@@ -141,7 +141,7 @@ def generate_invoice_pdf(bill_data: dict) -> Path:
 
     y -= 20
     c.setFont("Helvetica", 10)
-    c.drawString(50, y, "Hasvika Medical & Fancy  |  Retail Manager Pro")
+    c.drawString(50, y, "Hasvika Medical & Fancy")
     c.drawRightString(width - 50, y, f"Date: {bill_data['created_at']}")
 
     y -= 26
@@ -902,7 +902,7 @@ class ResumeHoldModal(ctk.CTkToplevel):
 class RetailApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Retail Manager Pro")
+        self.title("Hasvika M & F")
         self.geometry("1320x800")
         self.mode_name = "light"
         self.t = THEMES[self.mode_name]
@@ -1042,7 +1042,7 @@ class RetailApp(ctk.CTk):
         self.sidebar.grid_propagate(False)
 
         self.brand_label = ctk.CTkLabel(
-            self.sidebar, text="Retail Manager Pro", font=ctk.CTkFont(size=18, weight="bold")
+            self.sidebar, text="Hasvika M & F", font=ctk.CTkFont(size=18, weight="bold")
         )
         self.brand_label.pack(pady=(24, 24), padx=18, anchor="w")
 
