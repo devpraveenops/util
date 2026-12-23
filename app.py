@@ -1,5 +1,6 @@
 import calendar
 import csv
+import math
 import os
 import re
 import sqlite3
@@ -41,6 +42,23 @@ BACKUP_DIR = APP_ROOT / "backups"
 INVOICE_DIR = APP_ROOT / "invoices"
 EXPORT_DIR = APP_ROOT / "exports"
 DB_PATH = DATA_DIR / "store_data.db"
+
+
+def _resolve_resource_path(filename: str) -> Path:
+    """Resolve bundled assets (like app.ico / app.png) in frozen PyInstaller or dev runs."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / filename)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([exe_dir / filename, exe_dir / "assets" / filename])
+    script_dir = Path(__file__).resolve().parent
+    candidates.extend([script_dir / filename, script_dir / "assets" / filename, APP_ROOT / filename])
+    for p in candidates:
+        if p.exists():
+            return p
+    return script_dir / filename
 
 THEMES = {
     "light": {
@@ -134,6 +152,12 @@ def round_half_up(value) -> int:
     return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def floor_discount(value) -> int:
+    """Floor discount amounts so e.g. 10.80 becomes 10."""
+    amt = max(0.0, float(value or 0.0))
+    return int(math.floor(amt + 1e-9))
+
+
 def format_product_name(name: str) -> str:
     """Title/camel-case product names while keeping pharma abbreviations like CV, DS, SR uppercase."""
     cleaned = re.sub(r"\s+", " ", (name or "").strip())
@@ -166,7 +190,7 @@ def compute_item_discount_amount(item: dict) -> float:
     if mrp > price and qty > 0:
         return round((mrp - price) * qty, 2)
     if disc_pct > 0 and qty > 0:
-        base = price if price > 0 else mrp
+        base = mrp if mrp > 0 else price
         return round(base * qty * (disc_pct / 100.0), 2)
     return 0.0
 
@@ -188,15 +212,14 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
     right = width - left
     table_w = right - left
 
-    navy = colors.HexColor("#1B3B82")
-    row_alt = colors.HexColor("#F4F6FB")
     border_col = colors.HexColor("#CBD5E1")
+    brand_blue = colors.HexColor("#1B3B82")
     dark_text = colors.HexColor("#0F172A")
     muted_text = colors.HexColor("#475569")
 
     y = height - (26 if is_a5 else 42)
     c.setFont("Helvetica-Bold", 15 if is_a5 else 19)
-    c.setFillColor(dark_text)
+    c.setFillColor(brand_blue)
     c.drawString(left, y, "Hasvika Medical & Fancy")
 
     y -= 13 if is_a5 else 17
@@ -248,14 +271,14 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
         c.setFillColor(dark_text)
         c.drawRightString(right, y, f"Phone: {bill_data['customer_phone']}")
 
-    # Columns: Item, MRP, Qty, Total
+    # Columns: Item, Batch, MRP, Qty, Total (Qty x MRP)
     if is_a5:
-        col_widths = [table_w - 190, 62, 46, 82]
+        col_widths = [table_w - 236, 56, 56, 42, 82]
     else:
-        col_widths = [table_w - 285, 95, 70, 120]
+        col_widths = [table_w - 345, 76, 86, 63, 120]
 
-    headers = ["Item", "MRP", "Qty", "Total"]
-    aligns = ["L", "R", "R", "R"]
+    headers = ["Item", "Batch", "MRP", "Qty", "Total"]
+    aligns = ["L", "C", "R", "R", "R"]
     hdr_h = 24 if is_a5 else 28
     row_h = 21 if is_a5 else 25
 
@@ -265,22 +288,23 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
 
     def draw_table_header(top_y: float) -> float:
         bottom_y = top_y - hdr_h
-        c.setFillColor(navy)
-        c.rect(left, bottom_y, table_w, hdr_h, fill=1, stroke=0)
         c.setStrokeColor(border_col)
-        c.setLineWidth(0.6)
-        hdr_font = 8.4 if is_a5 else 9.6
+        c.setLineWidth(0.8)
+        c.rect(left, bottom_y, table_w, hdr_h, fill=0, stroke=1)
+        hdr_font = 8.2 if is_a5 else 9.5
         c.setFont("Helvetica-Bold", hdr_font)
-        c.setFillColor(colors.white)
+        c.setFillColor(dark_text)
         text_y = bottom_y + (hdr_h - hdr_font) / 2 + 1
         for i, title in enumerate(headers):
             x0, x1 = col_edges[i], col_edges[i + 1]
             if i > 0:
                 c.line(x0, bottom_y, x0, top_y)
             if aligns[i] == "R":
-                c.drawRightString(x1 - 7, text_y, title)
+                c.drawRightString(x1 - 6, text_y, title)
+            elif aligns[i] == "C":
+                c.drawCentredString((x0 + x1) / 2, text_y, title)
             else:
-                c.drawString(x0 + 7, text_y, title)
+                c.drawString(x0 + 6, text_y, title)
         return bottom_y
 
     y -= 14 if is_a5 else 18
@@ -288,21 +312,18 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
 
     entries_subtotal = 0.0
     computed_discount_total = 0.0
-    body_size = 8.2 if is_a5 else 9.5
-    pad_x = 7
-    name_max = 38 if is_a5 else 54
+    body_size = 8.0 if is_a5 else 9.4
+    pad_x = 6
+    name_max = 30 if is_a5 else 46
 
     for row_idx, item in enumerate(bill_data["items"]):
-        if y - row_h < (95 if is_a5 else 130):
+        if y - row_h < (112 if is_a5 else 150):
             c.showPage()
             y = height - (32 if is_a5 else 48)
             y = draw_table_header(y)
 
         top_y = y
         bottom_y = y - row_h
-        if row_idx % 2 == 1:
-            c.setFillColor(row_alt)
-            c.rect(left, bottom_y, table_w, row_h, fill=1, stroke=0)
 
         c.setStrokeColor(border_col)
         c.setLineWidth(0.6)
@@ -311,22 +332,23 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
             c.line(edge, bottom_y, edge, top_y)
 
         qty = float(item["qty"])
-        price = float(item["price"])
+        price = float(item.get("price", 0.0) or 0.0)
         mrp = float(item.get("mrp", 0.0) or price)
         line_mrp_total = qty * mrp
-        line_net_total = qty * price if price > 0 else line_mrp_total
 
         entries_subtotal += line_mrp_total
         computed_discount_total += compute_item_discount_amount(item)
 
         name_val = format_product_name(str(item["name"]))[:name_max]
+        batch_val = str(item.get("batch_no") or "-")[:12]
         qty_str = str(int(qty)) if qty.is_integer() else f"{qty:.2f}"
 
         cells = [
             name_val,
+            batch_val,
             f"{mrp:.2f}",
             qty_str,
-            f"{line_net_total:.2f}",
+            f"{line_mrp_total:.2f}",
         ]
 
         c.setFont("Helvetica", body_size)
@@ -336,6 +358,8 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
             x0, x1 = col_edges[i], col_edges[i + 1]
             if aligns[i] == "R":
                 c.drawRightString(x1 - pad_x, text_y, val)
+            elif aligns[i] == "C":
+                c.drawCentredString((x0 + x1) / 2, text_y, val)
             else:
                 c.drawString(x0 + pad_x, text_y, val)
 
@@ -344,8 +368,12 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
     discount_val = bill_data.get("discount_total")
     if discount_val is None:
         discount_val = bill_data.get("discount")
-    discount_amount = float(discount_val if discount_val is not None else computed_discount_total)
-    grand_total_num = float(bill_data["grand_total"])
+    raw_discount = float(discount_val if discount_val is not None else computed_discount_total)
+    discount_amount = floor_discount(raw_discount)
+
+    exact_net = entries_subtotal - discount_amount
+    grand_total_rounded = round_half_up(exact_net)
+    round_off = round(grand_total_rounded - exact_net, 2)
 
     label_x = col_edges[-2] - 10
     tot_size = 9.2 if is_a5 else 10.8
@@ -360,6 +388,11 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
     c.drawRightString(label_x, y, "Discount")
     c.drawRightString(right, y, f"- Rs. {discount_amount:.2f}")
 
+    y -= 16 if is_a5 else 21
+    c.drawRightString(label_x, y, "Round Off")
+    sign_str = "+" if round_off >= 0 else "-"
+    c.drawRightString(right, y, f"{sign_str} Rs. {abs(round_off):.2f}")
+
     y -= 12 if is_a5 else 15
     c.setStrokeColor(dark_text)
     c.setLineWidth(1.1)
@@ -369,7 +402,7 @@ def generate_invoice_pdf(bill_data: dict, paper_size: str = "A5") -> Path:
     c.setFont("Helvetica-Bold", 11 if is_a5 else 13)
     c.setFillColor(dark_text)
     c.drawRightString(label_x, y, "GRAND TOTAL")
-    c.drawRightString(right, y, f"Rs. {grand_total_num:.2f}")
+    c.drawRightString(right, y, f"Rs. {grand_total_rounded:.2f}")
 
     c.save()
     return pdf_path
@@ -561,6 +594,17 @@ class DatabaseManager:
                 notes TEXT
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS supplies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                unit TEXT NOT NULL DEFAULT 'Bundle',
+                stock REAL NOT NULL DEFAULT 0.0,
+                reorder_level REAL NOT NULL DEFAULT 1.0,
+                last_rate REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         self.conn.commit()
 
     def get_all_product_masters(self):
@@ -697,28 +741,94 @@ class DatabaseManager:
         self.conn.commit()
 
     def delete_batch(self, batch_id: int):
-        row = self.conn.execute("SELECT product_id FROM batches WHERE id = ?", (batch_id,)).fetchone()
+        # Only delete the batch row; keep the parent product master intact.
         self.conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
-        if row:
-            remaining = self.conn.execute(
-                "SELECT COUNT(*) AS cnt FROM batches WHERE product_id = ?", (row["product_id"],)
-            ).fetchone()["cnt"]
-            if remaining == 0:
-                self.conn.execute("DELETE FROM products WHERE id = ?", (row["product_id"],))
         self.conn.commit()
+
+    def get_stock_dashboard_summary(self) -> dict:
+        """Aggregate product master, batch, stock valuation, and expiry/low-stock counts."""
+        totals = self.conn.execute(
+            """SELECT
+                   (SELECT COUNT(*) FROM products) AS total_products,
+                   COUNT(b.id) AS total_batches,
+                   COALESCE(SUM(b.stock), 0) AS total_units,
+                   COALESCE(SUM(b.stock * COALESCE(b.landed_cost, b.pr_rate, 0.0)), 0.0) AS stock_landed_value,
+                   COALESCE(SUM(b.stock * COALESCE(b.mrp, b.price, 0.0)), 0.0) AS stock_mrp_value,
+                   COALESCE(SUM(CASE WHEN b.stock <= 5 THEN 1 ELSE 0 END), 0) AS low_stock_batches
+               FROM batches b"""
+        ).fetchone()
+
+        today_str = date.today().isoformat()
+        soon_str = date.fromordinal(date.today().toordinal() + 30).isoformat()
+
+        expired_count = self.conn.execute(
+            """SELECT COUNT(*) AS cnt FROM batches
+               WHERE expiry_date IS NOT NULL AND expiry_date != '' AND expiry_date < ?""",
+            (today_str,),
+        ).fetchone()["cnt"]
+
+        near_expiry_count = self.conn.execute(
+            """SELECT COUNT(*) AS cnt FROM batches
+               WHERE expiry_date IS NOT NULL AND expiry_date != ''
+                 AND expiry_date >= ? AND expiry_date <= ?""",
+            (today_str, soon_str),
+        ).fetchone()["cnt"]
+
+        alert_rows = self.conn.execute(
+            """SELECT
+                   b.id AS batch_id,
+                   p.sku,
+                   p.name,
+                   b.batch_no,
+                   b.stock,
+                   b.mrp,
+                   b.expiry_date,
+                   CASE
+                       WHEN b.expiry_date IS NOT NULL AND b.expiry_date != '' AND b.expiry_date < ? THEN 'EXPIRED'
+                       WHEN b.expiry_date IS NOT NULL AND b.expiry_date != '' AND b.expiry_date <= ? THEN 'NEAR EXPIRY'
+                       WHEN b.stock <= 5 THEN 'LOW STOCK'
+                       ELSE 'OK'
+                   END AS alert_type
+               FROM batches b
+               JOIN products p ON p.id = b.product_id
+               WHERE b.stock <= 5
+                  OR (b.expiry_date IS NOT NULL AND b.expiry_date != '' AND b.expiry_date <= ?)
+               ORDER BY
+                   CASE
+                       WHEN b.expiry_date IS NOT NULL AND b.expiry_date != '' AND b.expiry_date < ? THEN 0
+                       WHEN b.stock <= 5 THEN 1
+                       ELSE 2
+                   END,
+                   b.stock ASC,
+                   b.expiry_date ASC
+               LIMIT 50""",
+            (today_str, soon_str, soon_str, today_str),
+        ).fetchall()
+
+        return {
+            "total_products": int(totals["total_products"] or 0),
+            "total_batches": int(totals["total_batches"] or 0),
+            "total_units": int(totals["total_units"] or 0),
+            "stock_landed_value": round(float(totals["stock_landed_value"] or 0.0), 2),
+            "stock_mrp_value": round(float(totals["stock_mrp_value"] or 0.0), 2),
+            "low_stock_batches": int(totals["low_stock_batches"] or 0),
+            "expired_batches": int(expired_count or 0),
+            "near_expiry_batches": int(near_expiry_count or 0),
+            "alerts": [dict(r) for r in alert_rows],
+        }
 
     def create_bill(self, customer_name, customer_phone, cart_items, payment_mode: str = "Cash"):
         subtotal = 0.0
-        discount_total = 0.0
+        raw_discount_total = 0.0
         for item in cart_items:
             base = float(item["qty"]) * float(item["price"])
             disc_amt = compute_item_discount_amount(item)
             subtotal += base
-            discount_total += disc_amt
+            raw_discount_total += disc_amt
 
-        discount_total = round(discount_total, 2)
+        discount_total = float(floor_discount(raw_discount_total))
         gst_total = 0.0
-        grand_total = round_half_up(subtotal)
+        grand_total = round_half_up(subtotal - discount_total)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         bill_no = f"INV-{datetime.now().strftime('%Y%m%d%H%M%S')}"
 
@@ -790,9 +900,10 @@ class DatabaseManager:
         status: str = "HOLD",
     ) -> int:
         subtotal = sum(float(item["qty"]) * float(item["price"]) for item in cart_items)
-        discount_total = round(sum(compute_item_discount_amount(item) for item in cart_items), 2)
+        raw_discount = sum(compute_item_discount_amount(item) for item in cart_items)
+        discount_total = float(floor_discount(raw_discount))
         gst_total = 0.0
-        grand_total = round_half_up(subtotal)
+        grand_total = round_half_up(subtotal - discount_total)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cur = self.conn.cursor()
 
@@ -911,7 +1022,8 @@ class DatabaseManager:
         data = dict(bill)
         data["items"] = [dict(i) for i in items]
         if data.get("discount_total") is None or float(data["discount_total"]) == 0.0:
-            data["discount_total"] = round(sum(compute_item_discount_amount(i) for i in data["items"]), 2)
+            raw_disc = sum(compute_item_discount_amount(i) for i in data["items"])
+            data["discount_total"] = float(floor_discount(raw_disc))
         return data
 
     def get_sales_and_expense_summary(self) -> dict:
@@ -996,6 +1108,71 @@ class DatabaseManager:
 
     def delete_expense(self, expense_id: int):
         self.conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+        self.conn.commit()
+
+    def get_supplies(self, search: str = ""):
+        if search:
+            q = f"%{search}%"
+            return self.conn.execute(
+                "SELECT * FROM supplies WHERE name LIKE ? OR unit LIKE ? ORDER BY name",
+                (q, q),
+            ).fetchall()
+        return self.conn.execute("SELECT * FROM supplies ORDER BY name").fetchall()
+
+    def upsert_supply(self, name: str, unit: str, reorder_level: float, last_rate: float = 0.0):
+        name_clean = format_product_name(name).upper()
+        unit_clean = (unit or "Bundle").strip().title()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur = self.conn.cursor()
+        existing = cur.execute("SELECT id FROM supplies WHERE name = ?", (name_clean,)).fetchone()
+        if existing:
+            cur.execute(
+                """UPDATE supplies
+                   SET unit=?, reorder_level=?, last_rate=?, updated_at=?
+                   WHERE id=?""",
+                (unit_clean, reorder_level, last_rate, now, existing["id"]),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO supplies (name, unit, stock, reorder_level, last_rate, updated_at)
+                   VALUES (?, ?, 0.0, ?, ?, ?)""",
+                (name_clean, unit_clean, reorder_level, last_rate, now),
+            )
+        self.conn.commit()
+
+    def purchase_supply(self, supply_id: int, qty: float, amount: float, purchase_date: str, notes: str = ""):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        unit_rate = round(amount / qty, 2) if qty > 0 else 0.0
+        cur = self.conn.cursor()
+        row = cur.execute("SELECT name, unit FROM supplies WHERE id = ?", (supply_id,)).fetchone()
+        if not row:
+            return
+        cur.execute(
+            """UPDATE supplies
+               SET stock = stock + ?, last_rate = ?, updated_at = ?
+               WHERE id = ?""",
+            (qty, unit_rate, now, supply_id),
+        )
+        title = f"{row['name']} ({qty:g} {row['unit']})"
+        detail_notes = notes.strip() or f"Supply purchase: {qty:g} {row['unit']}"
+        cur.execute(
+            "INSERT INTO expenses (title, category, amount, expense_date, notes) VALUES (?, 'SUPPLIES', ?, ?, ?)",
+            (title, amount, purchase_date, detail_notes),
+        )
+        self.conn.commit()
+
+    def use_supply(self, supply_id: int, qty: float):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute(
+            """UPDATE supplies
+               SET stock = MAX(0.0, stock - ?), updated_at = ?
+               WHERE id = ?""",
+            (qty, now, supply_id),
+        )
+        self.conn.commit()
+
+    def delete_supply(self, supply_id: int):
+        self.conn.execute("DELETE FROM supplies WHERE id = ?", (supply_id,))
         self.conn.commit()
 
     def create_backup(self, target_dir: Path | None = None) -> Path:
@@ -1218,23 +1395,6 @@ class ResumeHoldModal(ctk.CTkToplevel):
 
         self.refresh()
 
-    def refresh(self):
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
-        for h in self.db.get_held_bills():
-            self.tree.insert(
-                "",
-                "end",
-                values=(
-                    h["id"], h["bill_no"], h["customer_name"],
-                    h["customer_phone"] or "-", f"{int(h['grand_total']):,}", h["created_at"],
-                ),
-            )
-        children = self.tree.get_children()
-        if children:
-            self.tree.selection_set(children[0])
-            self.tree.focus(children[0])
-
     def delete_selected(self):
         sel = self.tree.selection()
         if not sel:
@@ -1253,6 +1413,138 @@ class ResumeHoldModal(ctk.CTkToplevel):
         if data:
             self.on_load_callback(hold_id, data)
             self.destroy()
+
+
+class InvoiceDetailsModal(ctk.CTkToplevel):
+    """Modal viewer displaying full invoice metadata, line items, discount, round-off, and PDF actions."""
+
+    def __init__(self, master, bill_data: dict, theme: dict, pdf_size_var: ctk.StringVar, on_print_callback):
+        super().__init__(master)
+        self.bill_data = bill_data
+        self.t = theme
+        self.pdf_size_var = pdf_size_var
+        self.on_print_callback = on_print_callback
+
+        bill_no = bill_data.get("bill_no", "Invoice")
+        self.title(f"Invoice Details — {bill_no}")
+        self.geometry("860x540")
+        self.minsize(740, 440)
+        self.configure(fg_color=theme["panel_bg"])
+        self.transient(master)
+        self.grab_set()
+
+        self.update_idletasks()
+        x = master.winfo_x() + (master.winfo_width() - 860) // 2
+        y = master.winfo_y() + (master.winfo_height() - 540) // 2
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        # Header
+        hdr = ctk.CTkFrame(self, fg_color="transparent")
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        ctk.CTkLabel(
+            hdr, text=f"Invoice {bill_no}", font=ctk.CTkFont(size=20, weight="bold"), text_color=theme["text"]
+        ).pack(side="left")
+        ctk.CTkLabel(
+            hdr, text=f"Date: {bill_data.get('created_at', '-')}", font=ctk.CTkFont(size=12), text_color=theme["muted"]
+        ).pack(side="right")
+
+        # Customer & Payment meta card
+        meta_card = ctk.CTkFrame(
+            self, corner_radius=8, border_width=1, fg_color=theme["card_bg"], border_color=theme["card_border"]
+        )
+        meta_card.pack(fill="x", padx=20, pady=(0, 10))
+        cust = format_product_name(str(bill_data.get("customer_name") or "Walk-in"))
+        phone = bill_data.get("customer_phone") or "-"
+        mode = bill_data.get("payment_mode") or "Cash"
+        ctk.CTkLabel(
+            meta_card,
+            text=f"Customer: {cust}    |    Phone: {phone}    |    Payment: {mode}",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=theme["text"],
+        ).pack(anchor="w", padx=14, pady=10)
+
+        # Items table
+        table_wrap = ctk.CTkFrame(
+            self, corner_radius=8, border_width=1, fg_color=theme["tree_bg"], border_color=theme["card_border"]
+        )
+        table_wrap.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+
+        cols = ("name", "batch", "mrp", "qty", "disc_pct", "line_mrp_total")
+        tree = ttk.Treeview(table_wrap, columns=cols, show="headings", style="Retail.Treeview")
+        for col, title, w, anchor in [
+            ("name", "Item Name", 280, "w"),
+            ("batch", "Batch", 105, "center"),
+            ("mrp", "MRP (₹)", 95, "e"),
+            ("qty", "Qty", 65, "center"),
+            ("disc_pct", "Disc %", 85, "e"),
+            ("line_mrp_total", "Total (Qty×MRP)", 125, "e"),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=w, anchor=anchor)
+
+        sb = ttk.Scrollbar(table_wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+        sb.pack(side="right", fill="y", pady=4, padx=(0, 4))
+
+        subtotal_mrp = 0.0
+        computed_disc = 0.0
+        for item in bill_data.get("items", []):
+            qty = float(item.get("qty", 0) or 0)
+            mrp = float(item.get("mrp", item.get("price", 0.0)) or 0.0)
+            line_total = qty * mrp
+            subtotal_mrp += line_total
+            computed_disc += compute_item_discount_amount(item)
+            qty_str = str(int(qty)) if qty.is_integer() else f"{qty:.2f}"
+            disc_pct = float(item.get("discount_percent", 0.0) or 0.0)
+            tree.insert(
+                "",
+                "end",
+                values=(
+                    format_product_name(str(item.get("name", ""))),
+                    item.get("batch_no") or "-",
+                    f"{mrp:.2f}",
+                    qty_str,
+                    f"{disc_pct:.1f}%",
+                    f"{line_total:.2f}",
+                ),
+            )
+
+        # Totals & Action bar
+        raw_disc = bill_data.get("discount_total")
+        discount_amt = floor_discount(raw_disc if raw_disc is not None else computed_disc)
+        exact_net = subtotal_mrp - discount_amt
+        grand_rounded = round_half_up(exact_net)
+        round_off = round(grand_rounded - exact_net, 2)
+        sign_str = "+" if round_off >= 0 else "-"
+
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.pack(fill="x", padx=20, pady=(0, 16))
+
+        ctk.CTkLabel(
+            bottom,
+            text=(
+                f"Subtotal: ₹{subtotal_mrp:,.2f}  |  Discount: -₹{discount_amt:,}  |  "
+                f"Round Off: {sign_str}₹{abs(round_off):.2f}  |  Grand Total: ₹{grand_rounded:,}"
+            ),
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=theme["text"],
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            bottom, text="Close", width=90, height=34, corner_radius=8,
+            fg_color=theme["slate"], hover_color=theme["slate_hover"],
+            command=self.destroy,
+        ).pack(side="right")
+
+        ctk.CTkButton(
+            bottom, text="Print / Export PDF", width=150, height=34, corner_radius=8,
+            fg_color=theme["accent"], hover_color=theme["accent_hover"],
+            font=ctk.CTkFont(weight="bold"), command=self._trigger_print,
+        ).pack(side="right", padx=(0, 8))
+
+    def _trigger_print(self):
+        self.on_print_callback(self.bill_data)
 
 
 class RetailApp(ctk.CTk):
@@ -1294,12 +1586,44 @@ class RetailApp(ctk.CTk):
         self.frames: dict[str, ctk.CTkFrame] = {}
         self.cards: list[ctk.CTkFrame] = []
         self.trees: list[ttk.Treeview] = []
+        self.stock_kpi_tiles: dict[str, dict] = {}
 
         self._build_layout()
+        self._apply_app_icon()
         self.apply_theme_styles()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show_frame("billing")
         self.after(150, self._check_autosave_on_startup)
+
+    def _apply_app_icon(self):
+        """Apply custom .ico (Windows) or .png icon to the main window."""
+        ico_path = _resolve_resource_path("app.ico")
+        if ico_path.exists() and sys.platform.startswith("win"):
+            try:
+                self.iconbitmap(str(ico_path))
+            except Exception:
+                pass
+            try:
+                self.after(200, lambda p=str(ico_path): self._safe_iconbitmap(p))
+            except Exception:
+                pass
+
+        png_path = _resolve_resource_path("app.png")
+        if png_path.exists():
+            try:
+                from tkinter import PhotoImage
+
+                self._icon_photo = PhotoImage(file=str(png_path))
+                self.iconphoto(True, self._icon_photo)
+            except Exception:
+                pass
+
+    def _safe_iconbitmap(self, ico_path: str):
+        try:
+            if self.winfo_exists():
+                self.wm_iconbitmap(ico_path)
+        except Exception:
+            pass
 
     def _bind_case_formatter(self, entry: ctk.CTkEntry, mode: str = "upper"):
         def _format(event=None):
@@ -1443,12 +1767,14 @@ class RetailApp(ctk.CTk):
         self.brand_label.pack(pady=(24, 24), padx=18, anchor="w")
 
         nav_items = [
+            ("stock_dashboard", "Stock Dashboard"),
             ("products", "Products & Stock"),
             ("add_product", "+ Add Product Master"),
             ("add_batch", "+ Add Batch Stock"),
             ("billing", "Customer Billing (POS)"),
             ("history", "Bill History & Summary"),
             ("expenses", "Expenses Tracker"),
+            ("supplies", "Supplies Stock"),
             ("backup", "DB Backup & Safety"),
         ]
         for key, label in nav_items:
@@ -1476,6 +1802,7 @@ class RetailApp(ctk.CTk):
         self.container.grid(row=0, column=1, sticky="nsew", padx=20, pady=16)
 
         self.frames = {
+            "stock_dashboard": self._build_stock_dashboard_frame(),
             "products": self._build_products_frame(),
             "add_product": self._build_add_product_master_frame(),
             "add_batch": self._build_add_batch_frame(),
@@ -1483,6 +1810,7 @@ class RetailApp(ctk.CTk):
             "billing": self._build_billing_frame(),
             "history": self._build_history_frame(),
             "expenses": self._build_expenses_frame(),
+            "supplies": self._build_supplies_frame(),
             "backup": self._build_backup_frame(),
         }
 
@@ -1502,9 +1830,9 @@ class RetailApp(ctk.CTk):
         for frame in self.frames.values():
             frame.pack_forget()
         self.frames[name].pack(fill="both", expand=True)
-        self._refresh_nav_colors()
-
-        if name == "products":
+        if name == "stock_dashboard":
+            self.refresh_stock_dashboard()
+        elif name == "products":
             self.refresh_products()
         elif name == "add_batch":
             self.refresh_product_master_dropdown()
@@ -1514,6 +1842,8 @@ class RetailApp(ctk.CTk):
             self.refresh_history()
         elif name == "expenses":
             self.refresh_expenses()
+        elif name == "supplies":
+            self.refresh_supplies()
 
     def open_calendar_for(self, entry: ctk.CTkEntry):
         DatePickerModal(self, self.t, entry)
@@ -1703,7 +2033,7 @@ class RetailApp(ctk.CTk):
 
         self.summary_label = ctk.CTkLabel(
             footer,
-            text="Subtotal: ₹0.00  |  Discount: ₹0.00  |  Grand Total: ₹0",
+            text="Subtotal: ₹0.00  |  Discount: ₹0  |  Grand Total: ₹0",
             font=ctk.CTkFont(size=14, weight="bold"),
         )
         self.summary_label.pack(side="left")
@@ -2007,12 +2337,12 @@ class RetailApp(ctk.CTk):
             self.cart_tree.delete(iid)
 
         subtotal = 0.0
-        discount_total = 0.0
+        raw_discount_total = 0.0
         for idx, item in enumerate(self.cart):
             line_total = float(item["qty"]) * float(item["price"])
             disc_amt = compute_item_discount_amount(item)
             subtotal += line_total
-            discount_total += disc_amt
+            raw_discount_total += disc_amt
             mrp = float(item.get("mrp", 0.0))
             landed = float(item.get("landed_cost", item.get("pr_rate", 0.0)) or 0.0)
             disc = float(item.get("discount_percent", 0.0))
@@ -2030,10 +2360,11 @@ class RetailApp(ctk.CTk):
                     f"{line_total:.2f}",
                 ),
             )
-        grand_total = round_half_up(subtotal)
+        discount_total = floor_discount(raw_discount_total)
+        grand_total = round_half_up(subtotal - discount_total)
         self.summary_label.configure(
             text=(
-                f"Subtotal: ₹{subtotal:,.2f}  |  Discount: ₹{discount_total:,.2f}  |  "
+                f"Subtotal: ₹{subtotal:,.2f}  |  Discount: ₹{discount_total:,}  |  "
                 f"Grand Total: ₹{grand_total:,}"
             )
         )
@@ -2107,6 +2438,178 @@ class RetailApp(ctk.CTk):
             messagebox.showerror("Missing PDF", str(exc))
         except Exception as exc:
             messagebox.showerror("Print Error", f"Could not print {self.last_pdf_path.name}:\n{exc}")
+
+    # --- Stock Dashboard ---
+    def _build_stock_dashboard_frame(self):
+        t = self.t
+        frame = ctk.CTkFrame(self.container, fg_color="transparent")
+
+        header = ctk.CTkFrame(frame, fg_color="transparent")
+        header.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(
+            header, text="Product Stock Dashboard", font=ctk.CTkFont(size=22, weight="bold")
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            header, text="Refresh", width=95, height=34,
+            fg_color=t["slate"], hover_color=t["slate_hover"],
+            command=self.refresh_stock_dashboard,
+        ).pack(side="right")
+        ctk.CTkButton(
+            header, text="+ Add Batch Stock", width=150, height=34,
+            fg_color=t["success"], hover_color=t["success_hover"],
+            font=ctk.CTkFont(weight="bold"), command=lambda: self.show_frame("add_batch"),
+        ).pack(side="right", padx=(0, 8))
+        ctk.CTkButton(
+            header, text="View All Stock", width=125, height=34,
+            fg_color=t["accent"], hover_color=t["accent_hover"],
+            font=ctk.CTkFont(weight="bold"), command=lambda: self.show_frame("products"),
+        ).pack(side="right", padx=(0, 8))
+
+        kpi_card = self._make_card(frame)
+        kpi_card.pack(fill="x", pady=(0, 12))
+        kpi_grid = ctk.CTkFrame(kpi_card, fg_color="transparent")
+        kpi_grid.pack(fill="x", padx=10, pady=10)
+        for col in range(4):
+            kpi_grid.grid_columnconfigure(col, weight=1, uniform="stock_kpi")
+
+        tile_defs = [
+            ("products", "PRODUCT MASTERS", t["kpi_sales"]),
+            ("batches", "ACTIVE BATCHES", t["accent"]),
+            ("units", "TOTAL STOCK QTY", t["kpi_profit"]),
+            ("landed_val", "LANDED VALUE", t["kpi_expense"]),
+            ("mrp_val", "MRP VALUE", t["kpi_sales"]),
+            ("low_stock", "LOW STOCK (<=5)", t["kpi_expense"]),
+            ("near_expiry", "EXPIRING <=30D", t["warning"]),
+            ("expired", "EXPIRED BATCHES", t["kpi_net_neg"]),
+        ]
+        self.stock_kpi_tiles.clear()
+        for idx, (key, title, color) in enumerate(tile_defs):
+            tile = self._make_kpi_tile(kpi_grid, title, color)
+            r, c = divmod(idx, 4)
+            tile["frame"].grid(row=r, column=c, sticky="nsew", padx=5, pady=5)
+            self.stock_kpi_tiles[key] = tile
+
+        alert_card = self._make_card(frame)
+        alert_card.pack(fill="both", expand=True)
+
+        alert_hdr = ctk.CTkFrame(alert_card, fg_color="transparent")
+        alert_hdr.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            alert_hdr, text="Stock & Expiry Alerts", font=ctk.CTkFont(size=15, weight="bold")
+        ).pack(side="left")
+        ctk.CTkLabel(
+            alert_hdr, text="Double-click a batch to edit stock/expiry", text_color=t["muted"]
+        ).pack(side="right")
+
+        cols = ("batch_id", "sku", "name", "batch_no", "stock", "mrp", "expiry", "alert")
+        self.stock_alert_tree = ttk.Treeview(alert_card, columns=cols, show="headings")
+        self.trees.append(self.stock_alert_tree)
+        for col, title, w in [
+            ("batch_id", "ID", 55),
+            ("sku", "SKU", 95),
+            ("name", "Product Name", 280),
+            ("batch_no", "Batch No", 110),
+            ("stock", "Stock", 75),
+            ("mrp", "MRP (₹)", 95),
+            ("expiry", "Expiry", 110),
+            ("alert", "Alert", 130),
+        ]:
+            self.stock_alert_tree.heading(col, text=title)
+            self.stock_alert_tree.column(col, width=w, anchor="w" if col == "name" else "center")
+        self.stock_alert_tree.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        self.stock_alert_tree.bind("<Double-1>", lambda e: self._open_alert_batch_for_edit())
+
+        return frame
+
+    def refresh_stock_dashboard(self):
+        if not hasattr(self, "stock_kpi_tiles"):
+            return
+        t = self.t
+        summary = self.db.get_stock_dashboard_summary()
+
+        tiles = self.stock_kpi_tiles
+        tiles["products"]["value"].configure(text=f"{summary['total_products']:,}")
+        tiles["products"]["sub"].configure(text="Defined masters")
+
+        tiles["batches"]["value"].configure(text=f"{summary['total_batches']:,}")
+        tiles["batches"]["sub"].configure(text="Batch records")
+
+        tiles["units"]["value"].configure(text=f"{summary['total_units']:,}")
+        tiles["units"]["sub"].configure(text="Total units on hand")
+
+        tiles["landed_val"]["value"].configure(text=f"₹{summary['stock_landed_value']:,.0f}")
+        tiles["landed_val"]["sub"].configure(text="Cost basis")
+
+        tiles["mrp_val"]["value"].configure(text=f"₹{summary['stock_mrp_value']:,.0f}")
+        tiles["mrp_val"]["sub"].configure(text="Retail value")
+
+        low_cnt = summary["low_stock_batches"]
+        tiles["low_stock"]["value"].configure(
+            text=f"{low_cnt:,}", text_color=t["kpi_net_neg"] if low_cnt else t["kpi_profit"]
+        )
+        tiles["low_stock"]["sub"].configure(text="Needs reorder")
+
+        near_cnt = summary["near_expiry_batches"]
+        tiles["near_expiry"]["value"].configure(
+            text=f"{near_cnt:,}", text_color=t["warning"] if near_cnt else t["kpi_profit"]
+        )
+        tiles["near_expiry"]["sub"].configure(text="Next 30 days")
+
+        exp_cnt = summary["expired_batches"]
+        tiles["expired"]["value"].configure(
+            text=f"{exp_cnt:,}", text_color=t["kpi_net_neg"] if exp_cnt else t["kpi_profit"]
+        )
+        tiles["expired"]["sub"].configure(text="Remove / return")
+
+        for iid in self.stock_alert_tree.get_children():
+            self.stock_alert_tree.delete(iid)
+
+        for row in summary["alerts"]:
+            alert_type = row["alert_type"]
+            tag = "expired" if alert_type == "EXPIRED" else ("near_expiry" if alert_type == "NEAR EXPIRY" else "low")
+            self.stock_alert_tree.insert(
+                "",
+                "end",
+                values=(
+                    row["batch_id"],
+                    row["sku"] or "-",
+                    format_product_name(row["name"]),
+                    row["batch_no"] or "-",
+                    row["stock"],
+                    f"{float(row['mrp'] or 0.0):.2f}",
+                    row["expiry_date"] or "-",
+                    alert_type,
+                ),
+                tags=(tag,),
+            )
+
+    def _open_alert_batch_for_edit(self):
+        sel = self.stock_alert_tree.selection()
+        if not sel:
+            return
+        batch_id = int(self.stock_alert_tree.item(sel[0], "values")[0])
+        row = self.db.conn.execute(
+            self._batch_select_base() + " WHERE b.id = ?", (batch_id,)
+        ).fetchone()
+        if not row:
+            return
+        self.editing_batch_id = int(row["batch_id"])
+        self.editing_product_id = int(row["product_id"])
+        brand_display = f" | Brand: {row['brand_name']}" if row["brand_name"] else ""
+        self.ep_title_label.configure(
+            text=f"Product: {format_product_name(row['name'])}{brand_display} (SKU: {row['sku'] or '-'})"
+        )
+        self.ep_batch_no.delete(0, "end"); self.ep_batch_no.insert(0, row["batch_no"] or "")
+        self.ep_pr.delete(0, "end"); self.ep_pr.insert(0, f"{float(row['pr_rate'] or 0.0):.2f}")
+        self.ep_landed.delete(0, "end"); self.ep_landed.insert(0, f"{float(row['landed_cost'] or 0.0):.2f}")
+        self.ep_mrp.delete(0, "end"); self.ep_mrp.insert(0, f"{float(row['mrp'] or 0.0):.2f}")
+        self.ep_price.delete(0, "end"); self.ep_price.insert(0, f"{float(row['price'] or 0.0):.2f}")
+        self.ep_discount.delete(0, "end"); self.ep_discount.insert(0, f"{float(row['discount_percent'] or 0.0):.1f}")
+        self.ep_stock.delete(0, "end"); self.ep_stock.insert(0, str(row["stock"] or 0))
+        self.ep_gst.delete(0, "end"); self.ep_gst.insert(0, f"{float(row['gst_percent'] or 0.0):.1f}")
+        self.ep_expiry.delete(0, "end"); self.ep_expiry.insert(0, row["expiry_date"] or "")
+        self.show_frame("edit_product")
 
     # --- Products & Batches Stock ---
     def _build_products_frame(self):
@@ -2543,7 +3046,7 @@ class RetailApp(ctk.CTk):
             messagebox.showinfo("Select Row", "Please select a batch to delete.")
             return
         batch_id = int(self.prod_tree.item(sel[0], "values")[0])
-        if messagebox.askyesno("Confirm", "Delete selected batch?"):
+        if messagebox.askyesno("Confirm", "Delete selected batch? Product details will be kept."):
             self.db.delete_batch(batch_id)
             self.refresh_products()
 
@@ -2785,6 +3288,7 @@ class RetailApp(ctk.CTk):
             self.hist_tree.heading(col, text=title)
             self.hist_tree.column(col, width=w, anchor="center")
         self.hist_tree.pack(fill="both", expand=True, padx=6, pady=6)
+        self.hist_tree.bind("<Double-1>", lambda e: self.view_selected_bill())
 
         bottom = ctk.CTkFrame(frame, fg_color="transparent")
         bottom.pack(fill="x", pady=(10, 0))
@@ -2795,6 +3299,10 @@ class RetailApp(ctk.CTk):
         ctk.CTkButton(
             bottom, text="Reprint Selected PDF", width=170, command=self.reprint_selected_bill
         ).pack(side="right")
+        ctk.CTkButton(
+            bottom, text="View Details", width=125, fg_color=t["accent"], hover_color=t["accent_hover"],
+            command=self.view_selected_bill,
+        ).pack(side="right", padx=(0, 8))
 
         self.hist_next_btn = ctk.CTkButton(bottom, text="Next >", width=75, command=self.hist_next_page)
         self.hist_next_btn.pack(side="right", padx=(14, 4))
@@ -2872,13 +3380,13 @@ class RetailApp(ctk.CTk):
             self.hist_tree.delete(iid)
         for b in self.db.get_bills(search, limit=self.hist_page_size, offset=offset):
             b_keys = b.keys()
-            disc_val = float(b["discount_total"]) if "discount_total" in b_keys and b["discount_total"] is not None else 0.0
+            disc_val = floor_discount(b["discount_total"]) if "discount_total" in b_keys and b["discount_total"] is not None else 0
             self.hist_tree.insert(
                 "",
                 "end",
                 values=(
                     b["id"], b["bill_no"], b["customer_name"], b["customer_phone"] or "-",
-                    f"{b['subtotal']:.2f}", f"{disc_val:.2f}",
+                    f"{b['subtotal']:.2f}", f"{disc_val}",
                     f"{b['grand_total']:,}", f"{float(b['profit']):.2f}", b["created_at"],
                 ),
             )
@@ -2890,6 +3398,31 @@ class RetailApp(ctk.CTk):
         self.hist_next_btn.configure(
             state="normal" if self.hist_current_page < self.hist_total_pages else "disabled"
         )
+
+    def view_selected_bill(self):
+        sel = self.hist_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Invoice", "Select an invoice row to view details.")
+            return
+        bill_id = int(self.hist_tree.item(sel[0], "values")[0])
+        data = self.db.get_bill_with_items(bill_id)
+        if not data:
+            messagebox.showwarning("Not Found", "Could not load invoice details.")
+            return
+
+        def _print_bill(bill_dict: dict):
+            paper_size = self.pdf_size_var.get() if hasattr(self, "pdf_size_var") else "A4"
+            pdf_path = generate_invoice_pdf(bill_dict, paper_size=paper_size)
+            self.last_pdf_path = pdf_path
+            self.reprint_btn.configure(state="normal")
+            try:
+                print_pdf(pdf_path)
+            except FileNotFoundError as exc:
+                messagebox.showerror("Missing PDF", str(exc))
+            except Exception as exc:
+                messagebox.showerror("Print Error", f"Could not print {pdf_path.name}:\n{exc}")
+
+        InvoiceDetailsModal(self, data, self.t, self.pdf_size_var, _print_bill)
 
     def reprint_selected_bill(self):
         sel = self.hist_tree.selection()
@@ -2920,7 +3453,7 @@ class RetailApp(ctk.CTk):
             )
             for r in rows:
                 r_keys = r.keys()
-                disc_val = float(r["discount_total"]) if "discount_total" in r_keys and r["discount_total"] is not None else 0.0
+                disc_val = floor_discount(r["discount_total"]) if "discount_total" in r_keys and r["discount_total"] is not None else 0
                 writer.writerow(
                     [r["bill_no"], r["customer_name"], r["customer_phone"] or "", r["subtotal"], disc_val, r["grand_total"], round(float(r["profit"]), 2), r["created_at"]]
                 )
@@ -3053,6 +3586,178 @@ class RetailApp(ctk.CTk):
             return
         self.db.delete_expense(int(self.exp_tree.item(sel[0], "values")[0]))
         self.refresh_expenses()
+
+    # --- Supplies / Consumables Stock (Logs Purchase to Expenses) ---
+    def _build_supplies_frame(self):
+        t = self.t
+        frame = ctk.CTkFrame(self.container, fg_color="transparent")
+
+        top = ctk.CTkFrame(frame, fg_color="transparent")
+        top.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            top, text="Supplies & Consumables Stock", font=ctk.CTkFont(size=22, weight="bold")
+        ).pack(side="left")
+
+        self.sup_search = ctk.CTkEntry(
+            top, placeholder_text="Search A4 paper, photo paper, lamination...", width=280, height=34
+        )
+        self.sup_search.pack(side="right")
+        self._bind_uppercase(self.sup_search)
+        self.sup_search.bind("<KeyRelease>", lambda e: self.refresh_supplies(), add="+")
+
+        # Add / Define Supply Item card
+        add_card = self._make_card(frame)
+        add_card.pack(fill="x", pady=(0, 10), ipady=6)
+        self.sup_name = ctk.CTkEntry(add_card, placeholder_text="Item (e.g. A4 PAPER BUNDLE)", width=250)
+        self.sup_name.pack(side="left", padx=6, pady=8)
+        self._bind_uppercase(self.sup_name)
+        self.sup_unit = ctk.CTkEntry(add_card, placeholder_text="Unit (Bundle/Box/Pack)", width=155)
+        self.sup_unit.insert(0, "Bundle")
+        self.sup_unit.pack(side="left", padx=6)
+        self.sup_reorder = ctk.CTkEntry(add_card, placeholder_text="Reorder At", width=105)
+        self.sup_reorder.insert(0, "1")
+        self.sup_reorder.pack(side="left", padx=6)
+        ctk.CTkButton(
+            add_card, text="+ Add Supply", fg_color=t["accent"], hover_color=t["accent_hover"],
+            command=self.add_supply_item,
+        ).pack(side="left", padx=6)
+
+        # Purchase & Log Expense card
+        pur_card = self._make_card(frame)
+        pur_card.pack(fill="x", pady=(0, 10), ipady=6)
+        self.sup_pur_qty = ctk.CTkEntry(pur_card, placeholder_text="Qty Bought", width=110)
+        self.sup_pur_qty.pack(side="left", padx=6, pady=8)
+        self.sup_pur_amt = ctk.CTkEntry(pur_card, placeholder_text="Total Cost (₹)", width=130)
+        self.sup_pur_amt.pack(side="left", padx=6)
+        self.sup_pur_date = ctk.CTkEntry(pur_card, placeholder_text="YYYY-MM-DD", width=120)
+        self.sup_pur_date.insert(0, date.today().isoformat())
+        self.sup_pur_date.pack(side="left", padx=4)
+        ctk.CTkButton(
+            pur_card, text="Cal", width=48, fg_color=t["slate"],
+            command=lambda: self.open_calendar_for(self.sup_pur_date),
+        ).pack(side="left", padx=(0, 6))
+        self.sup_pur_notes = ctk.CTkEntry(pur_card, placeholder_text="Vendor / Notes (optional)", width=210)
+        self.sup_pur_notes.pack(side="left", padx=6)
+        ctk.CTkButton(
+            pur_card, text="Log Purchase & Expense", fg_color=t["success"], hover_color=t["success_hover"],
+            font=ctk.CTkFont(weight="bold"), command=self.log_supply_purchase,
+        ).pack(side="left", padx=6)
+
+        table_card = self._make_card(frame)
+        table_card.pack(fill="both", expand=True)
+        cols = ("id", "name", "unit", "stock", "reorder", "last_rate", "status")
+        self.sup_tree = ttk.Treeview(table_card, columns=cols, show="headings")
+        self.trees.append(self.sup_tree)
+        for col, title, w in [
+            ("id", "ID", 50),
+            ("name", "Supply Item", 280),
+            ("unit", "Unit", 100),
+            ("stock", "In Stock", 95),
+            ("reorder", "Reorder At", 95),
+            ("last_rate", "Last Rate (₹)", 115),
+            ("status", "Status", 110),
+        ]:
+            self.sup_tree.heading(col, text=title)
+            self.sup_tree.column(col, width=w, anchor="w" if col == "name" else "center")
+        self.sup_tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+        bottom = ctk.CTkFrame(frame, fg_color="transparent")
+        bottom.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(
+            bottom, text="Purchases automatically post to Expenses under category SUPPLIES.", text_color=t["muted"]
+        ).pack(side="left")
+        ctk.CTkButton(
+            bottom, text="Delete Item", fg_color=t["danger"], hover_color=t["danger_hover"],
+            command=self.delete_supply_item,
+        ).pack(side="right")
+        ctk.CTkButton(
+            bottom, text="Use Qty...", fg_color=t["warning"], hover_color=t["warning_hover"],
+            command=self.use_supply_qty,
+        ).pack(side="right", padx=(0, 8))
+        return frame
+
+    def refresh_supplies(self):
+        if not hasattr(self, "sup_tree"):
+            return
+        for iid in self.sup_tree.get_children():
+            self.sup_tree.delete(iid)
+        search = self.sup_search.get().strip().upper()
+        for s in self.db.get_supplies(search):
+            stock = float(s["stock"] or 0.0)
+            reorder = float(s["reorder_level"] or 0.0)
+            is_low = stock <= reorder
+            tag = "low" if is_low else ""
+            status = "LOW / REORDER" if is_low else "OK"
+            self.sup_tree.insert(
+                "",
+                "end",
+                values=(
+                    s["id"], s["name"], s["unit"],
+                    f"{stock:g}", f"{reorder:g}", f"{float(s['last_rate'] or 0.0):.2f}", status,
+                ),
+                tags=(tag,) if tag else (),
+            )
+
+    def add_supply_item(self):
+        name = self.sup_name.get().strip().upper()
+        if not name:
+            messagebox.showwarning("Missing Name", "Enter a supply item name (e.g. A4 PAPER BUNDLE).")
+            return
+        unit = self.sup_unit.get().strip() or "Bundle"
+        try:
+            reorder = max(0.0, float(self.sup_reorder.get().strip() or 1.0))
+        except ValueError:
+            messagebox.showerror("Invalid Input", "Reorder level must be a number.")
+            return
+        self.db.upsert_supply(name, unit, reorder)
+        self.sup_name.delete(0, "end")
+        self.refresh_supplies()
+
+    def log_supply_purchase(self):
+        sel = self.sup_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Supply", "Select a supply item first.")
+            return
+        supply_id = int(self.sup_tree.item(sel[0], "values")[0])
+        try:
+            qty = float(self.sup_pur_qty.get().strip())
+            amt = float(self.sup_pur_amt.get().strip())
+            if qty <= 0 or amt <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid Input", "Enter valid positive Qty Bought and Total Cost.")
+            return
+        p_date = self.sup_pur_date.get().strip() or date.today().isoformat()
+        notes = self.sup_pur_notes.get().strip()
+        self.db.purchase_supply(supply_id, qty, amt, p_date, notes)
+        self.sup_pur_qty.delete(0, "end")
+        self.sup_pur_amt.delete(0, "end")
+        self.sup_pur_notes.delete(0, "end")
+        self.refresh_supplies()
+        messagebox.showinfo("Logged", "Purchase added to stock and logged to Expenses (SUPPLIES).")
+
+    def use_supply_qty(self):
+        sel = self.sup_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Supply", "Select a supply item first.")
+            return
+        vals = self.sup_tree.item(sel[0], "values")
+        supply_id = int(vals[0])
+        used = simpledialog.askfloat(
+            "Use Supply", f"Quantity used for {vals[1]} ({vals[2]}):", minvalue=0.1, parent=self
+        )
+        if used is None:
+            return
+        self.db.use_supply(supply_id, used)
+        self.refresh_supplies()
+
+    def delete_supply_item(self):
+        sel = self.sup_tree.selection()
+        if not sel:
+            return
+        if messagebox.askyesno("Confirm", "Delete selected supply item?"):
+            self.db.delete_supply(int(self.sup_tree.item(sel[0], "values")[0]))
+            self.refresh_supplies()
 
     # --- DB Backup & Safety ---
     def _build_backup_frame(self):
